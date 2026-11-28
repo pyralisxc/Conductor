@@ -153,20 +153,28 @@ test('preflight defaults to develop checks without requiring a local execution p
 
   assert.equal(receipt.result.status, 'blocked');
   assert.equal(receipt.result.intent, 'develop');
-  assert.equal(receipt.result.checks.length, 4);
+  assert.equal(receipt.result.checks.length, 3);
   assert.deepEqual(
     receipt.result.checks.map((check) => check.check),
     [
       'repository.access',
       'github.read',
       'github.write',
-      'development-intelligence.read',
     ],
   );
-  assert.equal(
-    receipt.result.checks.at(-1)?.error?.code,
-    'TOOL_UNAVAILABLE',
-  );
+  assert.equal(receipt.result.checks.some((check) => check.check === 'development-intelligence.read'), false);
+});
+
+test('unavailable DI does not degrade ordinary GitHub readiness', async () => {
+  const runtime = new ConductorToolRuntime({ providers: [provider({ id: 'github', checks: [
+    readyCheck('repository.access', 'github'), readyCheck('github.read', 'github'), readyCheck('github.write', 'github'),
+  ] }), provider({ id: 'di', checks: [{ check: 'development-intelligence.read', status: 'blocked', provider: 'di', summary: 'unavailable', diagnostics: [] }] })] });
+  const receipt = await runtime.preflightProject(project, 'develop');
+  assert.equal(receipt.status, 'succeeded');
+  if (receipt.status === 'succeeded') {
+    assert.equal(receipt.result.status, 'ready');
+    assert.equal(receipt.result.checks.find((check) => check.check === 'development-intelligence.read')?.status, 'blocked');
+  }
 });
 
 test('preflight intents select only their required evidence planes', async () => {

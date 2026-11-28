@@ -278,11 +278,11 @@ const CORE_PREFLIGHT_OPERATIONS = new Set<import('./types.js').RuntimeOperationN
 ]);
 
 const REQUIRED_PREFLIGHT_CHECKS: Record<PreflightIntent, readonly PreflightCheckId[]> = {
-  inspect: ['repository.access', 'github.read', 'development-intelligence.read'],
-  develop: ['repository.access', 'github.read', 'github.write', 'development-intelligence.read'],
+  inspect: ['repository.access', 'github.read'],
+  develop: ['repository.access', 'github.read', 'github.write'],
   execute: [
     'repository.access', 'github.read', 'github.write', 'workspace.access',
-    'shell.execute', 'tests.run', 'development-intelligence.read',
+    'shell.execute', 'tests.run',
   ],
 };
 
@@ -2532,7 +2532,7 @@ export class ConductorToolRuntime {
             project: resolvedProject,
             intent,
             status,
-            checks: orderedChecks,
+            checks: [...orderedChecks, ...(checks.has('development-intelligence.read') ? [checks.get('development-intelligence.read')!] : [])],
           },
           diagnostics,
         };

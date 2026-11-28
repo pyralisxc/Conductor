@@ -79,7 +79,7 @@ This document tests the **current bounded runtime**. Future automation experimen
 39. `deployment.env.list` returns variable metadata without values.
 40. Environment upsert/update/remove operates on one exact bound project and exact key/ID/target; production-scoped changes require exact owner approval.
 41. Environment values remain write-only: secret material never appears in receipts, diagnostics, audit output, or recoverable idempotency state.
-42. Cross-project Vercel writes require an explicit exact repository/project/installation binding plus the active repository work scope; installation-wide provider reach alone never authorizes mutation.
+42. Cross-project Vercel writes require an explicit exact repository/project/installation binding plus authenticated write access; installation-wide provider reach alone never authorizes mutation.
 43. `deployment.delete` removes only one exact terminal bound deployment: current production and active builds are refused, historical production artifacts require exact owner approval, and idempotent replay does not repeat deletion.
 
 ## Current runtime — release and reconciliation

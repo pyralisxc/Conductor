@@ -7,7 +7,7 @@ import { CONDUCTOR_WRITE_SCOPE } from './auth.js';
 import type { AuthInfo, ServerContext, ServerCapabilities } from '@modelcontextprotocol/server';
 import type { ProjectReference } from '../runtime/types.js';
 import type { WorkAction, WorkScopeAuthorizer } from './work-scope.js';
-import { clientFingerprint, issueBootstrapEvidence, verifyBootstrapEvidence, issueLifecycleGate, verifyLifecycleGate, issueWorkScopeApprovalGate, verifyWorkScopeApprovalGate } from './work-scope.js';
+import { clientFingerprint, issueBootstrapEvidence, verifyBootstrapEvidence, issueLifecycleGate, verifyLifecycleGate } from './work-scope.js';
 
 const diagnosticSchema = z.object({
   level: z.enum(['info', 'warning', 'error']),
@@ -82,7 +82,7 @@ const capabilitiesReceiptSchema = z.union([
     status: z.literal('succeeded'),
     result: z.object({
       contractVersion: z.literal('conductor.tool-runtime.v0'),
-      catalogVersion: z.literal('conductor.catalog.v17'),
+      catalogVersion: z.literal('conductor.catalog.v18'),
       catalogDigest: z.string().regex(/^[0-9a-f]{64}$/u),
       operations: z.array(z.object({
         name: runtimeOperationSchema,
@@ -131,7 +131,7 @@ const preflightReceiptSchema = z.union([
 
 const oauthSecurity = [{ type: 'oauth2', scopes: ['conductor.read'] }];
 const oauthWriteSecurity = [{ type: 'oauth2', scopes: ['conductor.read', 'conductor.write'] }];
-const workContextSchema = z.string().min(20).max(1024).describe('Token from work-scope.begin or work.bootstrap for this conversation’s active repository; required for code/deployment writes');
+const workContextSchema = z.string().min(20).max(1024).describe('Legacy work context; no longer required for code or deployment writes');
 const workScopeBeginOutputSchema = z.object({ workContext: workContextSchema, repository: z.string(), expiresAt: z.number() });
 const bootstrapEvidenceSchema = z.string().min(20).max(2048).optional().describe('Short-lived signed handle from work.bootstrap; valid only for safe adjacent reads and never for mutations');
 
@@ -211,10 +211,10 @@ const readReceiptSchema = z.object({ receipt: z.union([
 ]) });
 
 export function createConductorMcpServer(runtime: ConductorToolRuntime, workScope?: WorkScopeAuthorizer, events?: PrEventService): McpServer {
-  async function requireScopedWrite(auth: AuthInfo | undefined, action: WorkAction, project: ProjectReference, workContext?: string): Promise<void> {
+  async function requireWriteAccess(auth: AuthInfo | undefined, project: ProjectReference): Promise<void> {
     requireWriteScope(auth?.scopes);
-    if (!workScope) throw new Error('Owner-managed work scope is not configured');
-    await workScope.assertAllowed(auth, action, runtime.resolveProjectReference(project), workContext);
+    if (!auth?.clientId) throw new Error('Authenticated client identity is required');
+    runtime.resolveProjectReference(project);
   }
 
   function withBootstrapReadEvidence(input: Record<string, any>, extra: ServerContext): Record<string, any> {
@@ -236,7 +236,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
   const server = new McpServer(
     { name: 'conductor', version: '0.1.0' },
     {
-      instructions: 'Establish the active repository from the user or workspace. Prefer work.bootstrap when exposed: it returns capabilities, development status and the client-bound workScope.workContext in one call. Otherwise call capabilities, then work-scope.begin once and reuse its workContext for code and deployment writes; issue routing and maintenance in another repository do not change the active repository. Search for an existing issue before creating another; comment there when it owns the new evidence, and link a confirmed duplicate before closing it. Use preflight_project for readiness and preflight_operation with workContext for code/deployment writes or without it for issue routing. Treat unavailable or blocked checks as hard evidence; do not infer hidden access or project meaning.',
+      instructions: 'Choose the tools that fit the task. Read an exact resource directly when known; work.bootstrap and preflight are optional project summaries. Provider permissions, exact target checks, and owner approval for Main or production continue to apply.',
     },
   );
 
@@ -317,22 +317,9 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
     return result(await runtime.operationStatus(input, { clientId }));
   });
 
-  if (workScope) server.registerTool('work-scope.identity', {
-    title: 'Identify this connected client for owner scope management',
-    description: 'Return this OAuth client fingerprint and any owner-granted code-work exceptions. Prefer work.bootstrap for conversation startup when exposed; otherwise begin the active repository with work-scope.begin. Issue routing depends on provider access and current session authorization. Share the fingerprint with the owner to grant a temporary wider scope in the Conductor owner page.',
-    inputSchema: z.object({}),
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    _meta: { securitySchemes: oauthSecurity },
-  }, async (_input, extra) => {
-    const clientId = extra.http?.authInfo?.clientId;
-    if (!clientId) throw new Error('Authenticated client identity is required');
-    const scope = await workScope.describe(clientId);
-    return { content: [{ type: 'text', text: JSON.stringify(scope) }] };
-  });
-
   if (workScope) server.registerTool('work-scope.begin', {
-    title: 'Begin code work in the active repository',
-    description: 'When work.bootstrap is unavailable, call once after establishing this conversation’s active exact owner/repository. Return the same workContext in structuredContent and text JSON; reuse it for code and deployment writes in this conversation. Do not switch the active repository merely to work on an issue routed elsewhere; ask the owner for an additional scoped grant. The declaration is agent supplied and cannot independently prove the chat’s workspace.',
+    title: 'Create a legacy work context',
+    description: 'Legacy compatibility: return a signed client-bound context. Conductor writes no longer require it; provider authorization and exact target checks still apply.',
     inputSchema: z.object({ repository: z.string().min(3).describe('Exact owner/repository of the active development project') }),
     outputSchema: workScopeBeginOutputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -346,62 +333,11 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
   });
 
 
-  if (workScope) server.registerTool('work-scope.request', {
-    title: 'Request additional repository development scope',
-    description: 'Create a signed self-describing human gate for an exact additional repository set without changing the active repository. This does not grant authority by itself; the owner must explicitly approve the returned exact scope in chat before work-scope.approve may apply it.',
-    inputSchema: z.object({
-      workContext: workContextSchema,
-      developRepositories: z.array(z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u)).min(1).max(20),
-      durationMinutes: z.number().int().min(15).max(720).default(240),
-    }),
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    _meta: { securitySchemes: oauthWriteSecurity },
-  }, async (input, extra) => {
-    requireWriteScope(extra.http?.authInfo?.scopes);
-    const clientId = extra.http?.authInfo?.clientId;
-    if (!clientId) throw new Error('Authenticated client identity is required');
-    const issued = issueWorkScopeApprovalGate(clientId, input);
-    const result = {
-      stage: 'human-gate',
-      summary: issued.gate.reason,
-      gate: issued.gate,
-      continuation: { handle: issued.handle, expiresAt: issued.expiresAt, gateId: issued.gateId },
-    };
-    return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
-  });
-
-  if (workScope) server.registerTool('work-scope.approve', {
-    title: 'Approve exact additional repository development scope',
-    description: 'Apply only a signed additional-repository gate after fresh explicit owner approval. The grant is bound to this exact work context and cannot change the active repository or authorize Main/production/destructive actions.',
-    inputSchema: z.object({
-      workContext: workContextSchema,
-      gate: z.string().min(20).max(4096),
-      approvalReference: z.string().regex(/^owner-approved:/u).max(500),
-    }),
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    _meta: { securitySchemes: oauthWriteSecurity },
-  }, async (input, extra) => {
-    requireWriteScope(extra.http?.authInfo?.scopes);
-    const clientId = extra.http?.authInfo?.clientId;
-    if (!clientId) throw new Error('Authenticated client identity is required');
-    const gate = verifyWorkScopeApprovalGate(input.gate, clientId, input.workContext);
-    const grant = await workScope.approveAdditionalScope(clientId, input.workContext, gate);
-    const result = {
-      status: 'approved',
-      approvalReference: input.approvalReference,
-      gateId: gate.id,
-      grant,
-      doesNotAuthorize: gate.doesNotAuthorize,
-    };
-    return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
-  });
-
-
   const bootstrapWorkScope = workScope;
   if (runtime.workBootstrapReadEnabled && bootstrapWorkScope) {
     server.registerTool('work.bootstrap', {
       title: 'Bootstrap one development conversation',
-      description: 'Use at the start/resume of a development conversation. In one call it establishes the exact active repository work context and returns compact Main/Preview topology, active work/preflight, DI posture, deployment posture, and server catalog freshness. Echo a previously observed catalogDigest as clientCatalogDigest; stale-client-schema means refresh/reconnect before treating absent tools as unavailable.',
+      description: 'Optionally inspect Main/Preview topology, work, preflight, DI and deployment posture, and catalog freshness. A write-scoped client also receives a work context; read-only clients can use the snapshot without one.',
       inputSchema: z.object({
         project: projectSchema,
         limit: z.number().int().min(1).max(25).default(10),
@@ -409,19 +345,18 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       }),
       outputSchema: readReceiptSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      _meta: { securitySchemes: oauthWriteSecurity },
+      _meta: { securitySchemes: oauthSecurity },
     }, async (input, extra) => {
-      requireWriteScope(extra.http?.authInfo?.scopes);
       const clientId = extra.http?.authInfo?.clientId;
       if (!clientId) throw new Error('Authenticated client identity is required');
       const project = runtime.resolveProjectReference(input.project);
       const repository = project.repository ?? project.id;
-      const workContext = bootstrapWorkScope.begin(clientId, repository);
-      const ownerScope = await bootstrapWorkScope.describe(clientId);
+      const workContext = extra.http?.authInfo?.scopes?.includes(CONDUCTOR_WRITE_SCOPE)
+        ? bootstrapWorkScope.begin(clientId, repository) : null;
       const receipt = await runtime.workBootstrap({ ...input, project });
       if (receipt.status === 'succeeded') {
         const evidence = issueBootstrapEvidence(clientId, {
-          repository: workContext.repository,
+          repository,
           projectId: project.id,
           catalogDigest: receipt.result.catalogDigest,
           observedAt: receipt.result.observedAt,
@@ -430,7 +365,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
               provider: 'vercel',
               projectId: receipt.result.deployment.projectId,
               teamId: receipt.result.deployment.teamId,
-              repository: workContext.repository,
+              repository,
               projectName: receipt.result.deployment.projectName,
               productionBranch: receipt.result.deployment.productionBranch,
               productionDeploymentId: receipt.result.deployment.production?.id ?? null,
@@ -439,7 +374,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
           } : {}),
         });
         Object.assign(receipt.result, {
-          workScope: { ...workContext, ownerScope },
+          workScope: workContext,
           evidence: {
             handle: evidence.handle,
             expiresAt: evidence.expiresAt,
@@ -468,7 +403,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
 
   server.registerTool('preflight_project', {
     title: 'Preflight a development project',
-    description: 'Verify allowlisted repository, GitHub read/write, workspace, shell, tests, and read-only Development Intelligence access before development work begins.',
+    description: 'Optionally inspect readiness for the selected intent. Development Intelligence is reported separately when available and is not required for ordinary GitHub work.',
     inputSchema: z.object({
       project: projectSchema,
       intent: z.enum(['inspect', 'develop', 'execute']).default('develop'),
@@ -505,11 +440,11 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       const action = writeAction(input.operation);
       if (receipt.status === 'succeeded' && action) {
         try {
-          await requireScopedWrite(extra.http?.authInfo, action, input.project, input.workContext);
-          receipt.result.checks.push({ provider: 'work-scope', status: 'ready', summary: 'Owner-managed repository scope permits this operation', diagnostics: [] });
+          await requireWriteAccess(extra.http?.authInfo, input.project);
+          receipt.result.checks.push({ provider: 'conductor', status: 'ready', summary: 'Authenticated client has Conductor write scope; provider checks determine target access', diagnostics: [] });
         } catch {
           receipt.result.status = 'blocked';
-          receipt.result.checks.push({ provider: 'work-scope', status: 'blocked', summary: 'Active repository context or owner exception does not permit this operation', diagnostics: [{ level: 'warning', source: 'work-scope', code: 'PERMISSION_DENIED', message: 'Begin work-scope.begin for the active repository, or ask the owner to grant an exact additional repository.' }] });
+          receipt.result.checks.push({ provider: 'conductor', status: 'blocked', summary: 'Authenticated write scope is required', diagnostics: [{ level: 'warning', source: 'conductor', code: 'PERMISSION_DENIED', message: 'The authenticated client needs Conductor write scope.' }] });
         }
       }
       return result(receipt);
@@ -723,14 +658,14 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
     const idempotencyKey = z.string().min(8).max(200);
     const deploymentId = z.string().regex(/^dpl_[A-Za-z0-9]+$/u);
     const approvalReference = z.string().min(16).max(500).regex(/^owner-approved:/u).optional().describe('Exact owner approval for production actions; must begin owner-approved: and include a non-empty approval reference.');
-    const base = { project: projectSchema, idempotencyKey, workContext: workContextSchema };
+    const base = { project: projectSchema, idempotencyKey, workContext: workContextSchema.optional() };
     const deployment = z.object({ ...base, deploymentId, approvalReference });
     const variable = z.object({ ...base, key: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u), value: z.string(), type: z.enum(['plain', 'encrypted', 'sensitive']), target: z.array(z.enum(['production','preview','development'])).min(1).max(3), gitBranch: z.string().optional(), customEnvironmentIds: z.array(z.string()).max(20).optional(), approvalReference });
     const writeTool = (name: 'deployment.redeploy' | 'deployment.git.create' | 'deployment.promote' | 'deployment.rollback' | 'deployment.delete' | 'deployment.env.upsert' | 'deployment.env.update' | 'deployment.env.remove' | 'deployment.vcr.create' | 'deployment.vcr.image.delete', title: string, description: string, inputSchema: z.ZodObject<any>, run: (input: any) => Promise<object>, destructive = false) => {
       server.registerTool(name, { title, description, inputSchema, outputSchema: mutationOutputSchema,
         annotations: { readOnlyHint: false, destructiveHint: destructive, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity } }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project as ProjectReference, input.workContext as string);
+        await requireWriteAccess(extra.http?.authInfo, input.project as ProjectReference);
         return result(await run(withoutWorkContext(input)));
       });
     };
@@ -761,24 +696,24 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
     server.registerTool('worker-runtime.dispatch', {
       title: 'Dispatch one exact DevOS-ready issue',
       description: 'Verify the exact GitHub issue is Ready and automation-eligible, prove there is no competing eligible canary work, then enable oh-my-symphony dispatch. This does not authorize Main.',
-      inputSchema: z.object({ project: projectSchema, workContext: workContextSchema, issueNumber: z.number().int().positive() }),
+      inputSchema: z.object({ project: projectSchema, workContext: workContextSchema.optional(), issueNumber: z.number().int().positive() }),
       outputSchema: readReceiptSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.workerRuntimeDispatch({ project: input.project, issueNumber: input.issueNumber }));
     });
 
     server.registerTool('worker-runtime.stop-dispatch', {
       title: 'Stop new autonomous dispatch',
       description: 'Disable new oh-my-symphony dispatch for the exact configured project without terminating or resetting existing workers.',
-      inputSchema: z.object({ project: projectSchema, workContext: workContextSchema }),
+      inputSchema: z.object({ project: projectSchema, workContext: workContextSchema.optional() }),
       outputSchema: readReceiptSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.workerRuntimeStopDispatch({ project: input.project }));
     });
 
@@ -791,12 +726,12 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         description: action === 'terminate'
           ? 'Terminate one exact oh-my-symphony worker while preserving runtime recovery identity; this is not destructive reset.'
           : action + ' one exact oh-my-symphony worker through the runtime native control semantics.',
-        inputSchema: z.object({ project: projectSchema, workContext: workContextSchema, identifier: workerIdentifier }),
+        inputSchema: z.object({ project: projectSchema, workContext: workContextSchema.optional(), identifier: workerIdentifier }),
         outputSchema: readReceiptSchema,
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: action !== 'terminate', openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         return result(await runtime.workerRuntimeControl(operation, { project: input.project, identifier: input.identifier }));
       });
     }
@@ -874,7 +809,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         title: 'Advance work until the next gate',
         description: 'Advance one canonical issue through deterministic already-authorized PR verification, Preview integration, safe merged-branch cleanup, and bounded Preview deployment proof. Stops at READY Preview by default. Main promotion preparation is explicit and may carry a release-batch issue set; Main itself still requires a signed human gate.',
         inputSchema: z.object({
-          project: projectSchema, workContext: workContextSchema, issueNumber: z.number().int().positive(),
+          project: projectSchema, workContext: workContextSchema.optional(), issueNumber: z.number().int().positive(),
           maxPolls: z.number().int().min(0).max(4).default(2), pollIntervalMs: z.number().int().min(0).max(1500).default(500),
           preparePromotion: z.boolean().default(false),
           promotionWorkItemNumbers: z.array(z.number().int().positive().safe()).refine(releaseIdentityFitsTransport, { message: `Inline release identity exceeds the ${RELEASE_IDENTITY_MAX_BYTES}-byte transport budget` }).optional(),
@@ -884,7 +819,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         const clientId = extra.http?.authInfo?.clientId;
         if (!clientId) throw new Error('Authenticated client identity is required');
         const resolved = runtime.resolveProjectReference(input.project);
@@ -905,7 +840,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         title: 'Resume exact approved Main gate',
         description: 'Resume only a signed human-approval lifecycle gate. Revalidates exact promotion PR head/base, requires a new owner-approved: reference, and may carry an explicit exact production-blocker override list into the existing audited promotion gate.',
         inputSchema: z.object({
-          project: projectSchema, workContext: workContextSchema, gate: z.string().min(20).max(4096),
+          project: projectSchema, workContext: workContextSchema.optional(), gate: z.string().min(20).max(4096),
           approvalReference: z.string().regex(/^owner-approved:/u).max(500),
           overrideBlockerIssueNumbers: z.array(z.number().int().positive()).max(100).optional(),
           idempotencyKey: z.string().min(8).max(200),
@@ -914,7 +849,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         const clientId = extra.http?.authInfo?.clientId;
         if (!clientId) throw new Error('Authenticated client identity is required');
         const resolved = runtime.resolveProjectReference(input.project);
@@ -936,7 +871,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Create one work/* branch from an exact full Git SHA. Requires durable idempotency and conductor.write.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         branch: z.string().min(6),
         fromSha: z.string().regex(/^[0-9a-f]{40}$/i),
         idempotencyKey: z.string().min(8).max(200),
@@ -945,16 +880,16 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.createBranch(withoutWorkContext(input)));
     });
 
     server.registerTool('git.integration.bootstrap', {
       title: 'Bootstrap Preview integration branch',
-      description: 'Create exactly preview or vercel-preview from the current provider-native default-branch SHA. Requires active code-work scope, durable idempotency, and an explicit owner-approved: approval reference. Existing same-SHA branch reconciles idempotently; conflicts are never overwritten.',
+      description: 'Create exactly preview or vercel-preview from the current provider-native default-branch SHA. Requires authenticated write access, durable idempotency, and an explicit owner-approved: approval reference. Existing same-SHA branch reconciles idempotently; conflicts are never overwritten.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         branch: z.enum(['preview', 'vercel-preview']),
         fromSha: z.string().regex(/^[0-9a-f]{40}$/i),
         approvalReference: z.string().trim().min(1).max(500),
@@ -964,7 +899,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.bootstrapIntegrationBranch(withoutWorkContext(input)));
     });
 
@@ -973,7 +908,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Delete one exact work/*, repair/*, or audit/* branch only when its expected head is unchanged, no open pull request uses it, and GitHub proves that exact head is already contained in Preview or the repository default branch.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         branch: z.string().min(6),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         idempotencyKey: z.string().min(8).max(200),
@@ -982,7 +917,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.deleteBranch(withoutWorkContext(input)));
     });
 
@@ -991,7 +926,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Create one bounded commit, including tracked-file deletions via null content, and advance a work/* branch only from expectedHeadSha with non-force protection. operation.status can inspect the original idempotencyKey while pending or after response loss. An incomplete matching retry reconciles a known exact candidate read-only and never blindly restarts execution.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         branch: z.string().min(6),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         message: z.string().min(1).max(500),
@@ -1002,7 +937,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       const clientId = extra.http?.authInfo?.clientId;
       if (!clientId) throw new Error('Authenticated client identity is required');
       return result(await runtime.createCommit(withoutWorkContext(input), { clientId }));
@@ -1014,7 +949,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         description: 'Create or edit one .github/workflows/*.yml|yaml file on an exact work/* branch. Requires provable GitHub App contents:write + workflows:write and returns bounded security-review findings. It never writes Preview/Main directly.',
         inputSchema: z.object({
           project: projectSchema,
-          workContext: workContextSchema,
+          workContext: workContextSchema.optional(),
           branch: z.string().min(6),
           expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
           message: z.string().min(1).max(500),
@@ -1026,7 +961,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         return result(await runtime.createWorkflowCommit(withoutWorkContext(input)));
       });
     }
@@ -1036,7 +971,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Open ordinary work/* into preview/vercel-preview, propose exact preview/vercel-preview to the provider-native default branch, or prepare exact provider-default-branch to Preview reconciliation. Optional canonical work-item numbers create native GitHub cross-references so transport PRs remain subordinate to one work identity. Creating a proposal never authorizes merge or production promotion.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         head: z.string().min(1).max(255),
         base: z.string().min(1).max(255).describe('Target branch for the pull request, for example main, preview, or vercel-preview'),
         title: z.string().min(1).max(256),
@@ -1049,7 +984,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.createPullRequest(withoutWorkContext(input)));
     });
 
@@ -1058,7 +993,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Add one idempotent comment to a pull request in an authorized repository.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         body: z.string().min(1),
         idempotencyKey: z.string().min(8).max(200),
@@ -1067,7 +1002,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.commentPullRequest(withoutWorkContext(input)));
     });
 
@@ -1077,7 +1012,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Add or remove labels while preserving unrelated labels. Requires conductor.write.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         add: z.array(z.string().min(1).max(100)).max(50).optional(),
         remove: z.array(z.string().min(1).max(100)).max(50).optional(),
@@ -1087,7 +1022,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.updatePullRequestLabels(withoutWorkContext(input)));
     });
 
@@ -1095,7 +1030,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
     if (runtime.pullRequestLifecycleMutationsEnabled) {
       const exactPullSchema = z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         idempotencyKey: z.string().min(8).max(200),
@@ -1109,7 +1044,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         return result(await runtime.closePullRequest(withoutWorkContext(input)));
       });
 
@@ -1121,7 +1056,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         return result(await runtime.readyPullRequestForReview(withoutWorkContext(input)));
       });
 
@@ -1133,7 +1068,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
         _meta: { securitySchemes: oauthWriteSecurity },
       }, async (input, extra) => {
-        await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+        await requireWriteAccess(extra.http?.authInfo, input.project);
         return result(await runtime.rerunPullRequestVerification(withoutWorkContext(input)));
       });
     }
@@ -1143,7 +1078,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Merge an exact PR head/base candidate into a non-default integration branch. Main/master/default branches are rejected.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         expectedBaseSha: z.string().regex(/^[0-9a-f]{40}$/i),
@@ -1154,7 +1089,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.mergeIntegrationPullRequest(withoutWorkContext(input)));
     });
 
@@ -1163,7 +1098,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Merge an exact repository-default-branch PR candidate into preview/vercel-preview using a merge commit. This repairs post-promotion ancestry and never targets production.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         expectedBaseSha: z.string().regex(/^[0-9a-f]{40}$/i),
@@ -1173,7 +1108,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.reconcilePreviewPullRequest(withoutWorkContext(input)));
     });
 
@@ -1182,7 +1117,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       description: 'Merge an exact approved Preview candidate into the repository default branch with a merge commit, then create or reconcile the exact-SHA Vercel Production deployment when a verified binding exists. Requires exact head/base identity, owner approval, and no open production-blocking work items unless every current blocker is explicitly named for override.',
       inputSchema: z.object({
         project: projectSchema,
-        workContext: workContextSchema,
+        workContext: workContextSchema.optional(),
         pullRequestNumber: z.number().int().positive(),
         expectedHeadSha: z.string().regex(/^[0-9a-f]{40}$/i),
         expectedBaseSha: z.string().regex(/^[0-9a-f]{40}$/i),
@@ -1195,7 +1130,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'develop', input.project, input.workContext);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.promotePullRequest(withoutWorkContext(input)));
     });
   }
@@ -1222,7 +1157,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'route-work', input.project);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.createWorkItem(input));
     });
 
@@ -1239,7 +1174,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'route-work', input.project);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.commentWorkItem(input));
     });
 
@@ -1259,7 +1194,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'route-work', input.project);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.updateWorkItemClassification(input));
     });
 
@@ -1280,7 +1215,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'route-work', input.project);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.updateWorkItemTriage(input));
     });
 
@@ -1297,7 +1232,7 @@ export function createConductorMcpServer(runtime: ConductorToolRuntime, workScop
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { securitySchemes: oauthWriteSecurity },
     }, async (input, extra) => {
-      await requireScopedWrite(extra.http?.authInfo, 'route-work', input.project);
+      await requireWriteAccess(extra.http?.authInfo, input.project);
       return result(await runtime.updateWorkItemStatus(input));
     });
   }
