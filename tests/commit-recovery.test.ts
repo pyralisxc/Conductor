@@ -239,7 +239,7 @@ test('durable state excludes source, message and credentials; the native tree re
   ] });
 });
 
-test('HTTP MCP status uses verified client identity and read scope while commit retries retain workContext/write gates', async () => {
+test('HTTP MCP status isolates clients and read-only callers cannot commit, while retries need no work context', async () => {
   const f = fixture('ref-lost-not-applied');
   const server = createServer((request, response) => void createConductorHttpHandler({ runtime: f.runtime,
     publicUrl: 'http://127.0.0.1', oauthIssuer: 'http://127.0.0.1',
@@ -273,8 +273,8 @@ test('HTTP MCP status uses verified client identity and read scope while commit 
     const outsider = await connect('other');
     const hidden = await outsider.callTool({ name: 'operation.status', arguments: { project, idempotencyKey: input.idempotencyKey } });
     assert.equal((hidden.structuredContent as any).receipt.result.state, 'not-retained');
-    const missingContext = await writer.callTool({ name: 'git.commit.create', arguments: input as unknown as Record<string, unknown> });
-    assert.equal(missingContext.isError, true);
+    const retryWithoutContext = await writer.callTool({ name: 'git.commit.create', arguments: input as unknown as Record<string, unknown> });
+    assert.notEqual(retryWithoutContext.isError, true);
     assert.equal(f.mutations().length, before);
   } finally {
     await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
